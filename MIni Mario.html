@@ -1,0 +1,387 @@
+﻿<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mini Mario</title>
+    <style>
+        body { text-align: center; font-family: Arial, sans-serif; background: #f5f5f5; }
+        canvas { border: 2px solid #333; background: skyblue; max-width: 100%; height: auto; }
+        button { padding: 8px 16px; margin-bottom: 12px; cursor: pointer; }
+        #message { min-height: 24px; }
+    </style>
+</head>
+<body>
+    <h1>Mini Mario</h1>
+    <p>← / →: 이동 | Space: 점프 | R: 다시 시작</p>
+    <p>동전 3개를 모두 모은 뒤 오른쪽 깃발에 도착하세요!</p>
+    <p>적의 머리를 밟으면 처치합니다. 옆에서 닿으면 목숨이 1개 줄어듭니다.</p>
+    <p>적은 총 6마리입니다. 빨간 가시 장애물은 밟아도 다치니 점프로 넘으세요.</p>
+    <p>점수: <span id="score">0</span> / 3 | 목숨: <span id="lives">3</span></p>
+    <button id="restartButton" type="button">다시 시작</button>
+    <br>
+    <canvas id="gameCanvas" width="700" height="400" aria-label="미니 마리오 게임 화면">Canvas를 지원하는 브라우저에서 실행하세요.</canvas>
+    <p id="message" role="status">발판 위의 동전을 모아 보세요.</p>
+
+    <script>
+        const canvas = document.getElementById("gameCanvas");
+        const ctx = canvas.getContext("2d");
+        const scoreText = document.getElementById("score");
+        const livesText = document.getElementById("lives");
+        const messageText = document.getElementById("message");
+        const restartButton = document.getElementById("restartButton");
+        let score = 0;
+        let lives = 3;
+        let invincibleTimer = 0; // 20ms마다 1씩 감소, 75이면 1.5초 무적
+        let gameOver = false;
+        let gameClear = false;
+        const gravity = 0.6;
+
+        const platforms = [
+            {x: 0, y: 360, width: 700, height: 40},
+            {x: 140, y: 290, width: 120, height: 20},
+            {x: 320, y: 230, width: 120, height: 20},
+            {x: 500, y: 170, width: 120, height: 20}
+        ];
+        const coins = [
+            {x: 180, y: 250, radius: 10, collected: false},
+            {x: 360, y: 190, radius: 10, collected: false},
+            {x: 540, y: 130, radius: 10, collected: false}
+        ];
+        const goal = {x: 650, y: 300, width: 30, height: 60};
+        const player = {
+            x: 50, y: 315, width: 35, height: 45,
+            dx: 0, dy: 0,
+            speed: 5, jumpPower: -12,
+            onGround: true
+        };
+        // 바닥과 발판 위에서 왼쪽과 오른쪽으로 왕복하는 적입니다.
+        const enemy = {
+            x: 380, y: 330, width: 30, height: 30,
+            dx: 2,
+            minX: 330, maxX: 440,
+            alive: true
+        };
+        // 기존 적 1마리에 5마리를 추가합니다. ...enemy는 공통 속성을 복사합니다.
+        const enemies = [
+            enemy,
+            {...enemy, x: 190, dx: -1.5, minX: 150, maxX: 260},
+            {...enemy, x: 530, dx: 1.5, minX: 500, maxX: 600},
+            {...enemy, x: 210, y: 260, dx: 1, minX: 140, maxX: 260},
+            {...enemy, x: 390, y: 200, dx: -1, minX: 320, maxX: 440},
+            {...enemy, x: 570, y: 140, dx: 1, minX: 500, maxX: 620}
+        ];
+        const enemyStartStates = enemies.map(function (enemy) {
+            return {x: enemy.x, y: enemy.y, dx: enemy.dx};
+        });
+        const obstacles = [
+            {x: 105, y: 340, width: 25, height: 20},
+            {x: 395, y: 210, width: 30, height: 20}, // 두 번째 공중 발판 위
+            {x: 575, y: 150, width: 30, height: 20}  // 세 번째 공중 발판 위
+        ];
+        const keys = {};
+
+        function drawEnemy(enemy) {
+            if (!enemy.alive) return;
+            ctx.fillStyle = "purple";
+            ctx.fillRect(enemy.x, enemy.y, enemy.width, enemy.height);
+            ctx.fillStyle = "white";
+            ctx.fillRect(enemy.x + 5, enemy.y + 6, 7, 8);
+            ctx.fillRect(enemy.x + 18, enemy.y + 6, 7, 8);
+            ctx.fillStyle = "black";
+            ctx.fillRect(enemy.x + 8, enemy.y + 8, 3, 4);
+            ctx.fillRect(enemy.x + 19, enemy.y + 8, 3, 4);
+        }
+
+        function moveEnemy(enemy) {
+            if (!enemy.alive) return;
+            enemy.x += enemy.dx;
+            // 적의 몸 전체가 이동 범위 안에 있도록 위치를 보정합니다.
+            if (enemy.x <= enemy.minX) {
+                enemy.x = enemy.minX;
+                enemy.dx = Math.abs(enemy.dx);
+            } else if (enemy.x + enemy.width >= enemy.maxX) {
+                enemy.x = enemy.maxX - enemy.width;
+                enemy.dx = -Math.abs(enemy.dx);
+            }
+        }
+
+        function checkEnemyCollision(enemy, previousBottom) {
+            if (!enemy.alive) return;
+
+            // 아래로 떨어지면서 발이 적의 윗면을 지나면 밟은 것으로 판정합니다.
+            const overlapX = player.x < enemy.x + enemy.width &&
+                             player.x + player.width > enemy.x;
+            if (overlapX && previousBottom <= enemy.y &&
+                player.y + player.height >= enemy.y &&
+                player.y + player.height > previousBottom) {
+                enemy.alive = false;
+                player.y = enemy.y - player.height;
+                player.dy = -8;
+                player.onGround = false;
+                messageText.textContent = "적을 밟아 처치했습니다!";
+            } else if (isOverlap(player, enemy) && invincibleTimer === 0) {
+                loseLife();
+            }
+        }
+
+        function drawObstacles() {
+            ctx.fillStyle = "crimson";
+            for (let obstacle of obstacles) {
+                // 장애물 하나를 삼각형 가시 3개로 그립니다.
+                const spikeWidth = obstacle.width / 3;
+                for (let i = 0; i < 3; i++) {
+                    const x = obstacle.x + i * spikeWidth;
+                    ctx.beginPath();
+                    ctx.moveTo(x, obstacle.y + obstacle.height);
+                    ctx.lineTo(x + spikeWidth / 2, obstacle.y);
+                    ctx.lineTo(x + spikeWidth, obstacle.y + obstacle.height);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+            }
+        }
+
+        function checkObstacleCollision() {
+            if (invincibleTimer > 0) return;
+            for (let obstacle of obstacles) {
+                // 가시 안의 높이에 따라 폭을 계산해 빈 모서리에서는 다치지 않습니다.
+                const bottom = Math.min(player.y + player.height, obstacle.y + obstacle.height);
+                if (bottom <= obstacle.y || player.y >= obstacle.y + obstacle.height) continue;
+                const spikeWidth = obstacle.width / 3;
+                const halfWidth = (bottom - obstacle.y) / obstacle.height * spikeWidth / 2;
+                for (let i = 0; i < 3; i++) {
+                    const centerX = obstacle.x + (i + 0.5) * spikeWidth;
+                    if (player.x < centerX + halfWidth && player.x + player.width > centerX - halfWidth) {
+                        loseLife();
+                        return;
+                    }
+                }
+            }
+        }
+
+        function resetPlayer() {
+            player.x = 50;
+            player.y = 315;
+            player.dx = 0;
+            player.dy = 0;
+            player.onGround = true;
+        }
+
+        function loseLife() {
+            if (gameOver || gameClear) return;
+            lives--;
+            livesText.textContent = lives;
+            if (lives === 0) {
+                gameOver = true;
+                messageText.textContent = "목숨을 모두 잃었습니다! R 또는 다시 시작 버튼을 누르세요.";
+            } else {
+                resetPlayer();
+                invincibleTimer = 75;
+                messageText.textContent = "목숨이 1개 줄었습니다! 1.5초 동안 무적입니다.";
+            }
+        }
+
+        function drawPlatforms() {
+            for (let platform of platforms) {
+                ctx.fillStyle = "sienna";
+                ctx.fillRect(platform.x, platform.y, platform.width, platform.height);
+                ctx.fillStyle = "forestgreen";
+                ctx.fillRect(platform.x, platform.y, platform.width, 5);
+            }
+        }
+
+        function drawCoins() {
+            for (let coin of coins) {
+                if (coin.collected) continue;
+                ctx.beginPath();
+                ctx.arc(coin.x, coin.y, coin.radius, 0, Math.PI * 2);
+                ctx.fillStyle = "gold";
+                ctx.fill();
+                ctx.strokeStyle = "darkgoldenrod";
+                ctx.stroke();
+            }
+        }
+
+        function drawGoal() {
+            ctx.fillStyle = "green";
+            ctx.fillRect(goal.x, goal.y, 5, goal.height);
+            ctx.fillStyle = score === coins.length ? "gold" : "white";
+            ctx.fillRect(goal.x + 5, goal.y + 5, goal.width - 5, 18);
+        }
+
+        function drawPlayer() {
+            // 무적 상태에서는 캐릭터가 깜빡입니다.
+            if (invincibleTimer > 0 && Math.floor(invincibleTimer / 5) % 2 === 1) return;
+            ctx.fillStyle = "red";
+            ctx.fillRect(player.x, player.y, player.width, player.height);
+            ctx.fillStyle = "blue";
+            ctx.fillRect(player.x, player.y + 20, player.width, 25);
+            ctx.fillStyle = "white";
+            ctx.fillRect(player.x + 8, player.y + 10, 6, 6);
+            ctx.fillRect(player.x + 22, player.y + 10, 6, 6);
+        }
+
+        // 두 사각형이 서로 겹치는지 확인합니다.
+        function isOverlap(a, b) {
+            return a.x < b.x + b.width && a.x + a.width > b.x &&
+                   a.y < b.y + b.height && a.y + a.height > b.y;
+        }
+
+        function movePlayer() {
+            player.dx = 0;
+            if (keys["ArrowLeft"]) player.dx -= player.speed;
+            if (keys["ArrowRight"]) player.dx += player.speed;
+            player.x += player.dx;
+
+            // 발판의 옆면을 통과하지 못하게 합니다.
+            for (let platform of platforms) {
+                if (!isOverlap(player, platform)) continue;
+                if (player.dx > 0) player.x = platform.x - player.width;
+                if (player.dx < 0) player.x = platform.x + platform.width;
+            }
+            player.x = Math.max(0, Math.min(canvas.width - player.width, player.x));
+
+            const previousY = player.y;
+            player.dy += gravity;
+            player.y += player.dy;
+            player.onGround = false;
+
+            for (let platform of platforms) {
+                if (!isOverlap(player, platform)) continue;
+                // 이전 위치와 비교해 발판의 위/아래 중 어디에 닿았는지 구분합니다.
+                if (player.dy > 0 && previousY + player.height <= platform.y) {
+                    player.y = platform.y - player.height;
+                    player.dy = 0;
+                    player.onGround = true;
+                } else if (player.dy < 0 && previousY >= platform.y + platform.height) {
+                    player.y = platform.y + platform.height;
+                    player.dy = 0;
+                }
+            }
+            if (player.y < 0) {
+                player.y = 0;
+                player.dy = 0;
+            }
+            if (player.y > canvas.height) {
+                loseLife();
+            }
+        }
+
+        function collectCoins() {
+            for (let coin of coins) {
+                if (coin.collected) continue;
+                // 사각형에서 동전 중심과 가장 가까운 점을 찾습니다.
+                const closestX = Math.max(player.x, Math.min(coin.x, player.x + player.width));
+                const closestY = Math.max(player.y, Math.min(coin.y, player.y + player.height));
+                const dx = coin.x - closestX;
+                const dy = coin.y - closestY;
+                if (dx * dx + dy * dy <= coin.radius * coin.radius) {
+                    coin.collected = true;
+                    score++;
+                    scoreText.textContent = score;
+                    messageText.textContent = score === coins.length
+                        ? "동전을 모두 모았습니다! 오른쪽 깃발로 가세요."
+                        : "동전 획득! 남은 동전: " + (coins.length - score) + "개";
+                }
+            }
+        }
+
+        function checkGoal() {
+            if (!isOverlap(player, goal)) return;
+            if (score === coins.length) {
+                gameClear = true;
+                messageText.textContent = "게임 클리어! R 또는 다시 시작 버튼으로 다시 도전하세요.";
+            } else {
+                messageText.textContent = "아직 동전이 " + (coins.length - score) + "개 남았습니다!";
+            }
+        }
+
+        function restartGame() {
+            resetPlayer();
+            lives = 3;
+            livesText.textContent = lives;
+            invincibleTimer = 0;
+            for (let i = 0; i < enemies.length; i++) {
+                enemies[i].x = enemyStartStates[i].x;
+                enemies[i].y = enemyStartStates[i].y;
+                enemies[i].dx = enemyStartStates[i].dx;
+                enemies[i].alive = true;
+            }
+            score = 0;
+            scoreText.textContent = score;
+            gameOver = false;
+            gameClear = false;
+            for (let coin of coins) coin.collected = false;
+            for (let key in keys) delete keys[key];
+            messageText.textContent = "발판 위의 동전을 모아 보세요.";
+            draw();
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            drawPlatforms();
+            drawCoins();
+            drawGoal();
+            drawObstacles();
+            for (let enemy of enemies) drawEnemy(enemy);
+            drawPlayer();
+            if (gameOver || gameClear) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = "white";
+                ctx.textAlign = "center";
+                ctx.font = "bold 32px Arial";
+                ctx.fillText(gameClear ? "게임 클리어!" : "게임 종료!", canvas.width / 2, 180);
+                ctx.font = "20px Arial";
+                ctx.fillText("점수: " + score + " / 3 | R: 다시 시작", canvas.width / 2, 220);
+            }
+        }
+
+        document.addEventListener("keydown", function (event) {
+            if (["ArrowLeft", "ArrowRight", "Space"].includes(event.code)) event.preventDefault();
+            keys[event.code] = true;
+            if (event.code === "KeyR" && !event.repeat) restartGame();
+            if (gameOver || gameClear) return;
+            if (event.code === "Space" && !event.repeat && player.onGround) {
+                player.dy = player.jumpPower;
+                player.onGround = false;
+            }
+        });
+        document.addEventListener("keyup", function (event) {
+            keys[event.code] = false;
+        });
+        // 다른 창으로 이동하면 눌린 키를 해제합니다.
+        window.addEventListener("blur", function () {
+            for (let key in keys) delete keys[key];
+        });
+        restartButton.addEventListener("click", function () {
+            restartGame();
+            restartButton.blur();
+        });
+
+        // 일정한 간격으로 이동, 판정, 그리기를 반복합니다.
+        setInterval(function () {
+            if (!document.hidden && !gameOver && !gameClear) {
+                if (invincibleTimer > 0) invincibleTimer--;
+                const previousBottom = player.y + player.height;
+                movePlayer();
+                if (!gameOver) {
+                    for (let enemy of enemies) moveEnemy(enemy);
+                    for (let enemy of enemies) {
+                        checkEnemyCollision(enemy, previousBottom);
+                        if (gameOver || invincibleTimer === 75) break;
+                    }
+                    if (!gameOver) checkObstacleCollision();
+                    if (!gameOver) {
+                        collectCoins();
+                        checkGoal();
+                    }
+                }
+            }
+            draw();
+        }, 20);
+        draw();
+    </script>
+</body>
+</html>
