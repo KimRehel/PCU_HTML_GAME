@@ -1,0 +1,320 @@
+﻿<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>위험한 간식 창고</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f4efe5; color: #24382b; font-family: system-ui, sans-serif; }
+    main { width: min(100% - 32px, 440px); margin: 32px auto; }
+    h1 { margin: 0 0 8px; font-size: clamp(26px, 7vw, 40px); }
+    p { margin: 8px 0; line-height: 1.55; }
+    .stats { display: flex; justify-content: space-between; gap: 8px; margin: 16px 0 10px; font-weight: 700; }
+    canvas { display: block; width: 100%; height: auto; border: 4px solid #293c31; border-radius: 12px; }
+    #status { min-height: 3.1em; }
+    button { border: 0; border-radius: 8px; padding: 10px 14px; color: white; background: #28573c; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    .legend { font-size: .9rem; }
+    .legend span { display: inline-block; margin-right: 10px; }
+    i { display: inline-block; width: 10px; height: 10px; margin-right: 4px; border-radius: 50%; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>위험한 간식 창고</h1>
+    <p>상자를 피해 간식을 모으세요.</p>
+    <div class="stats">
+      <span>점수 <strong id="score">0</strong></span>
+      <span>벽 통과 <strong id="skill">0 / 5</strong></span>
+    </div>
+    <canvas id="board" width="400" height="400" aria-label="스네이크 게임판"></canvas>
+    <div class="legend">
+      <span><i style="background:#ff7674"></i>기본 +1</span>
+      <span><i style="background:#ffd166"></i>황금 +3</span>
+      <span><i style="background:#bd8dff"></i>독 −1</span>
+      <span><i style="background:#8ee7ff"></i>? 무작위 효과</span>
+      <span><i style="background:#a76c43;border-radius:2px"></i>상자</span>
+      <span>🐭 움직이는 장애물</span>
+    </div>
+    <p class="legend" id="special">특수 먹이 대기 중</p>
+    <p class="legend">방향키로 이동 · 기본 먹이 5개로 충전 · 스페이스바로 상자 한 칸 또는 바깥 벽 통과</p>
+    <p id="status" role="status">상자와 벽을 피해 움직이세요.</p>
+    <button id="start" type="button" hidden>다시 시작</button>
+  </main>
+  <script>
+    const board = document.querySelector('#board');
+    const ctx = board.getContext('2d');
+    const scoreText = document.querySelector('#score');
+    const skillText = document.querySelector('#skill');
+    const specialText = document.querySelector('#special');
+    const statusText = document.querySelector('#status');
+    const startButton = document.querySelector('#start');
+    const size = 20;
+    const cell = board.width / size;
+    const mouseRow = 12;
+    // Each row is a stack of crates with a gap for crossing the aisle.
+    const crateRows = [
+      { y: 5, columns: [3, 4, 5, 6, 7, 12, 13, 14, 15, 16] },
+      { y: 9, columns: [5, 6, 7, 8, 9, 13, 14, 15, 16, 17] },
+      { y: 14, columns: [2, 3, 4, 5, 6, 10, 11, 12, 13, 14] }
+    ];
+    const directions = {
+      ArrowUp: { x: 0, y: -1 },
+      ArrowDown: { x: 0, y: 1 },
+      ArrowLeft: { x: -1, y: 0 },
+      ArrowRight: { x: 1, y: 0 }
+    };
+    const foods = {
+      normal: { points: 1, color: '#ff7674' },
+      gold: { points: 3, color: '#ffd166', label: '황금 먹이 +3점' },
+      poison: { points: -1, color: '#bd8dff', label: '독 먹이 −1점' },
+      mystery: { points: 0, color: '#8ee7ff', label: '물음표 먹이' }
+    };
+
+    let snake, boxes, food, specialFood, nextSpecialAt, direction, nextDirection, score, charge, armed, timer;
+    let mouse, mouseDirection, mouseTicks, firstSpecial;
+
+    function sameCell(a, b) {
+      return a.x === b.x && a.y === b.y;
+    }
+
+    function randomFreeCell(avoid = []) {
+      const occupied = [...snake, ...boxes, mouse, ...avoid];
+      const free = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const position = { x, y };
+          if (!occupied.some(item => sameCell(item, position))) free.push(position);
+        }
+      }
+      return free[Math.floor(Math.random() * free.length)];
+    }
+
+    function spawnFood() {
+      const position = randomFreeCell();
+      if (!position) return null;
+      // Keep a normal snack available even when only one free cell remains.
+      if (specialFood && sameCell(position, specialFood)) {
+        const otherPosition = randomFreeCell([specialFood]);
+        if (otherPosition) return { ...otherPosition, type: 'normal' };
+        specialFood = null;
+      }
+      return { ...position, type: 'normal' };
+    }
+
+    function updateSpecialFood(now) {
+      if (specialFood && now >= specialFood.expiresAt) specialFood = null;
+      if (specialFood || now < nextSpecialAt) return;
+
+      const position = randomFreeCell(food ? [food] : []);
+      const roll = Math.random();
+      const type = firstSpecial || roll < 0.5 ? 'mystery' : roll < 0.8 ? 'gold' : 'poison';
+      if (position) {
+        specialFood = { ...position, type, expiresAt: now + (type === 'mystery' ? 8000 : 5000) };
+        firstSpecial = false;
+      }
+      nextSpecialAt = now + 9000;
+    }
+
+    function applyMysteryEffect() {
+      const roll = Math.random();
+      if (roll < 0.4 && boxes.length) {
+        const row = boxes[Math.floor(Math.random() * boxes.length)].y;
+        boxes = boxes.filter(box => box.y !== row);
+        statusText.textContent = '벽 삭제! 상자 한 줄이 사라졌어요.';
+      } else if (roll < 0.7 && !armed && charge < 5) {
+        charge = 5;
+        statusText.textContent = '벽 통과 즉시 충전! 스페이스바로 발동하세요.';
+      } else {
+        score += 5;
+        statusText.textContent = '보너스 5점을 얻었어요!';
+      }
+    }
+
+    function moveMouse() {
+      mouseTicks++;
+      if (mouseTicks % 2 !== 0) return;
+      if (mouse.x + mouseDirection < 0 || mouse.x + mouseDirection >= size) {
+        mouseDirection *= -1;
+      }
+      mouse = { x: mouse.x + mouseDirection, y: mouseRow };
+    }
+
+    function drawSquare(position, color, inset) {
+      ctx.fillStyle = color;
+      ctx.fillRect(position.x * cell + inset, position.y * cell + inset, cell - inset * 2, cell - inset * 2);
+    }
+
+    function draw(now = performance.now()) {
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const outerAisle = x <= 1 || x >= size - 2 || y <= 1 || y >= size - 2;
+          const shade = (x + y) % 2;
+          drawSquare({ x, y }, outerAisle
+            ? (shade ? '#3b5344' : '#415a49')
+            : (shade ? '#273b30' : '#2b4034'), 0);
+        }
+      }
+      for (const box of boxes) {
+        drawSquare(box, '#5d3929', 0);
+        drawSquare(box, '#a76c43', 1);
+        drawSquare(box, '#d59865', 4);
+        ctx.fillStyle = '#8c5537';
+        ctx.fillRect(box.x * cell + 4, box.y * cell + 9, cell - 8, 2);
+      }
+      for (const snack of [food, specialFood]) {
+        if (!snack) continue;
+        ctx.fillStyle = foods[snack.type].color;
+        ctx.beginPath();
+        ctx.arc((snack.x + 0.5) * cell, (snack.y + 0.5) * cell, 7, 0, Math.PI * 2);
+        ctx.fill();
+        if (snack.type === 'mystery') {
+          ctx.fillStyle = '#24382b';
+          ctx.font = 'bold 12px system-ui';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('?', (snack.x + 0.5) * cell, (snack.y + 0.5) * cell);
+        }
+      }
+      snake.forEach((part, index) => drawSquare(part, index === 0 ? '#ccfb91' : '#79bf65', 1));
+      ctx.fillStyle = '#fff';
+      ctx.font = '17px system-ui';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('🐭', (mouse.x + 0.5) * cell, (mouse.y + 0.5) * cell);
+      scoreText.textContent = score;
+      skillText.textContent = armed ? '발동 중' : charge === 5 ? '사용 가능' : charge + ' / 5';
+      if (specialFood) {
+        const seconds = Math.max(0, Math.ceil((specialFood.expiresAt - now) / 1000));
+        const label = foods[specialFood.type].label;
+        specialText.textContent = label + ' · 남은 시간 ' + seconds + '초';
+      } else {
+        specialText.textContent = '특수 먹이 대기 중';
+      }
+    }
+
+    function reset() {
+      snake = [{ x: 5, y: 10 }, { x: 4, y: 10 }, { x: 3, y: 10 }];
+      direction = directions.ArrowRight;
+      nextDirection = direction;
+      boxes = crateRows.flatMap(({ y, columns }) => columns.map(x => ({ x, y })));
+      mouse = { x: 0, y: mouseRow };
+      mouseDirection = 1;
+      mouseTicks = 0;
+      firstSpecial = true;
+      specialFood = null;
+      nextSpecialAt = performance.now() + 3000;
+      food = spawnFood();
+      score = 0;
+      charge = 0;
+      armed = false;
+      draw();
+    }
+
+    function finish(message) {
+      clearInterval(timer);
+      timer = undefined;
+      specialText.textContent = '특수 먹이 대기 중';
+      statusText.textContent = message + ' 최종 점수 ' + score + '점.';
+      startButton.hidden = false;
+    }
+
+    function step() {
+      const now = performance.now();
+      updateSpecialFood(now);
+      const previousMouse = mouse;
+      direction = nextDirection;
+      const head = { x: snake[0].x + direction.x, y: snake[0].y + direction.y };
+      if (head.x < 0 || head.x >= size || head.y < 0 || head.y >= size) {
+        if (!armed) {
+          finish('벽에 부딪혔어요!');
+          return;
+        }
+        head.x = (head.x + size) % size;
+        head.y = (head.y + size) % size;
+        armed = false;
+        statusText.textContent = '벽을 통과했어요.';
+      }
+
+      const eaten = [food, specialFood].find(snack => snack && sameCell(head, snack));
+      const grows = eaten && (eaten.type === 'normal' || eaten.type === 'gold');
+      const body = grows ? snake : snake.slice(0, -1);
+      const hitsBox = boxes.some(box => sameCell(box, head));
+      if (hitsBox && !armed) {
+        draw();
+        finish('상자에 부딪혔어요!');
+        return;
+      }
+      if (body.some(part => sameCell(part, head))) {
+        draw();
+        finish('자기 몸에 부딪혔어요!');
+        return;
+      }
+      if (hitsBox) {
+        armed = false;
+        statusText.textContent = '상자를 통과했어요.';
+      }
+      moveMouse();
+      if (sameCell(head, mouse) || (sameCell(head, previousMouse) && sameCell(snake[0], mouse))) {
+        draw(now);
+        finish('쥐에 부딪혔어요!');
+        return;
+      }
+
+      snake.unshift(head);
+      if (!grows) snake.pop();
+      if (eaten) {
+        score = Math.max(0, score + foods[eaten.type].points);
+        if (eaten.type === 'normal' && !armed) {
+          charge = Math.min(5, charge + 1);
+        }
+        if (eaten.type === 'normal') {
+          if (charge === 5) statusText.textContent = '스페이스바를 눌러 벽 통과를 발동할 수 있어요.';
+          food = spawnFood();
+        } else {
+          if (eaten.type === 'mystery') {
+            applyMysteryEffect();
+          } else {
+            statusText.textContent = eaten.type === 'gold' ? '황금 먹이로 3점을 얻었어요!' : '독 먹이를 먹었어요.';
+          }
+          specialFood = null;
+        }
+      }
+      draw(now);
+      if (!food) finish('창고를 가득 채웠어요!');
+    }
+
+    function startGame() {
+      reset();
+      startButton.hidden = true;
+      statusText.textContent = '상자와 통로를 가로지르는 쥐를 피하세요.';
+      timer = setInterval(step, 165);
+    }
+
+    startButton.addEventListener('click', startGame);
+
+    document.addEventListener('keydown', event => {
+      if (timer === undefined) return;
+      if (Object.hasOwn(directions, event.key)) {
+        event.preventDefault();
+        const turn = directions[event.key];
+        if (nextDirection === direction && turn.x + direction.x !== 0 && turn.y + direction.y !== 0) {
+          nextDirection = turn;
+        }
+      }
+      if (event.code === 'Space') {
+        event.preventDefault();
+        if (charge === 5) {
+          charge = 0;
+          armed = true;
+          statusText.textContent = '다음에 닿는 상자 한 칸이나 바깥 벽을 한 번 통과해요.';
+          draw();
+        }
+      }
+    });
+
+    startGame();
+  </script>
+</body>
+</html>
