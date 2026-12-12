@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phaser Mini Mario</title>
+  <style>
+    body { margin: 0; text-align: center; font-family: Arial, sans-serif; color: #000; }
+    h1 { margin: .6em 0 .7em; font-size: clamp(24px, 3vw, 46px); }
+    p { margin: 0 0 1em; font-size: clamp(13px, 1.4vw, 21px); }
+    #game { width: 94%; margin: 0 auto; aspect-ratio: 1924 / 1068; background: #8bcde6; }
+    #game canvas { display: block; }
+  </style>
+</head>
+<body>
+  <h1>Phaser Mini Mario</h1>
+  <p>조작: ← / → 이동, Space 점프, R 다시 시작</p>
+  <div id="game" aria-label="플랫폼 게임 화면"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.90.0/dist/phaser.min.js"></script>
+  <script>
+    const WIDTH = 1924;
+    const HEIGHT = 1068;
+    const GROUND_Y = 1044;
+    const START_X = 89;
+    const PLAYER_WIDTH = 42;
+    const PLAYER_HEIGHT = 56;
+    const MOVE_SPEED = 460;
+    const JUMP_SPEED = 605;
+    const AIR_JUMP_SPEED = 530;
+    const GRAVITY = 1280;
+    const LAND_COLOR = 0x9a502c;
+
+    // 위치는 캔버스 왼쪽 위를 기준으로 하고, 발판은 x, y, 너비 순서로 적는다.
+    const ledges = [
+      [192, 948, 166], [138, 755, 165], [385, 673, 179], [344, 302, 165],
+      [481, 481, 179], [687, 206, 179], [660, 604, 165], [687, 783, 165],
+      [824, 412, 193], [935, 673, 179], [962, 962, 179],
+      [1168, 330, 179], [1209, 591, 165], [1237, 879, 165],
+      [1484, 508, 179], [1512, 247, 192], [1512, 783, 178],
+      [1718, 412, 165], [440, 865, 166]
+    ];
+    const coinPositions = [
+      [247, 893], [207, 701], [467, 618], [412, 247], [550, 426],
+      [742, 549], [742, 728], [894, 357], [1017, 618], [1044, 907],
+      [1237, 275], [1292, 536], [1319, 824], [1567, 453], [1581, 192],
+      [1594, 728], [1786, 357], [495, 810]
+    ];
+    // 적은 x, 발 위치 y, 순찰 범위의 왼쪽과 오른쪽 순서로 적는다.
+    const enemyPositions = [
+      [334, GROUND_Y, 278, 390], [850, GROUND_Y, 796, 940],
+      [1461, GROUND_Y, 1380, 1510], [450, 673, 409, 537],
+      [501, 865, 463, 580], [774, 206, 713, 840],
+      [971, 673, 958, 1086], [1022, 962, 987, 1114],
+      [1316, 330, 1193, 1323], [1336, 591, 1234, 1351],
+      [1582, 508, 1508, 1638], [1618, 783, 1538, 1665]
+    ];
+
+    function startGame() {
+      class MiniMario extends Phaser.Scene {
+        create() {
+          this.score = 0;
+          this.lives = 3;
+          this.finished = false;
+          this.invulnerableUntil = 0;
+          this.jumpsLeft = 2;
+          this.wasGrounded = false;
+          this.keys = this.input.keyboard.createCursorKeys();
+          this.restartKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.R);
+          this.physics.world.setBounds(0, 0, WIDTH, HEIGHT);
+
+          this.platforms = this.physics.add.staticGroup();
+          this.coins = this.physics.add.staticGroup();
+          this.enemies = this.physics.add.group({ allowGravity: false, immovable: true });
+
+          this.addPlatform(0, GROUND_Y, WIDTH, HEIGHT - GROUND_Y);
+          for (const [x, y, width] of ledges) this.addPlatform(x, y, width, 28);
+          for (const [x, y] of coinPositions) {
+            const coin = this.add.circle(x, y, 14, 0xffd500);
+            this.coins.add(coin);
+            coin.body.setCircle(14);
+          }
+          for (const [x, bottom, left, right] of enemyPositions) {
+            const enemy = this.add.rectangle(x, bottom - 17, 42, 34, 0x850080).setAlpha(0);
+            enemy.setData({ left, right });
+            this.enemies.add(enemy);
+            enemy.body.setVelocityX(105);
+          }
+
+          this.flag = this.add.rectangle(1876, GROUND_Y - 48, 41, 96, 0x007800);
+          this.add.rectangle(1876, GROUND_Y - 72, 28, 20, 0xffffff);
+          this.physics.add.existing(this.flag, true);
+
+          this.player = this.add.rectangle(START_X, GROUND_Y - PLAYER_HEIGHT / 2, PLAYER_WIDTH, PLAYER_HEIGHT, 0xff0000).setAlpha(0);
+          this.physics.add.existing(this.player);
+          this.player.body.setCollideWorldBounds(true);
+          this.physics.add.collider(this.player, this.platforms);
+          this.physics.add.overlap(this.player, this.coins, this.collectCoin, null, this);
+          this.physics.add.overlap(this.player, this.enemies, this.touchEnemy, null, this);
+          this.physics.add.overlap(this.player, this.flag, () => this.finish(true));
+
+          this.characters = this.add.graphics().setDepth(2);
+          this.hud = this.add.text(14, 10, "", {
+            fontFamily: "monospace", fontSize: "28px", color: "#10212a"
+          }).setDepth(3);
+          this.updateHud();
+          this.renderCharacters();
+        }
+
+        addPlatform(x, y, width, height) {
+          const platform = this.add.rectangle(x + width / 2, y + height / 2, width, height, LAND_COLOR);
+          this.platforms.add(platform);
+        }
+
+        renderCharacters() {
+          const art = this.characters;
+          art.clear();
+          for (const enemy of this.enemies.getChildren()) {
+            const x = enemy.x - 21;
+            const y = enemy.y - 17;
+            art.fillStyle(0x850080).fillRect(x, y, 42, 34);
+            art.fillStyle(0xffffff).fillRect(x + 9, y + 9, 8, 8);
+            art.fillRect(x + 25, y + 9, 8, 8);
+          }
+
+          const blinking = this.time.now < this.invulnerableUntil && Math.floor(this.time.now / 85) % 2;
+          if (blinking) return;
+          const x = this.player.x - PLAYER_WIDTH / 2;
+          const y = this.player.y - PLAYER_HEIGHT / 2;
+          art.fillStyle(0xff0000).fillRect(x, y, PLAYER_WIDTH, 25);
+          art.fillStyle(0x0000ff).fillRect(x, y + 25, PLAYER_WIDTH, PLAYER_HEIGHT - 25);
+          art.fillStyle(0xffffff).fillRect(x + 8, y + 12, 9, 8);
+          art.fillRect(x + 25, y + 12, 9, 8);
+        }
+
+        collectCoin(player, coin) {
+          if (this.finished) return;
+          coin.destroy();
+          this.score += 10;
+          this.updateHud();
+        }
+
+        touchEnemy(player, enemy) {
+          if (this.finished) return;
+          const body = player.body;
+          const previousBottom = body.prev.y + body.height;
+          if (body.velocity.y > 0 && previousBottom <= enemy.body.top + 7) {
+            enemy.destroy();
+            body.setVelocityY(-345);
+            this.jumpsLeft = 1;
+            this.score += 20;
+            this.updateHud();
+            return;
+          }
+          if (this.time.now < this.invulnerableUntil) return;
+
+          this.lives--;
+          this.updateHud();
+          if (this.lives === 0) {
+            this.finish(false);
+            return;
+          }
+          this.invulnerableUntil = this.time.now + 1200;
+          body.reset(START_X, GROUND_Y - PLAYER_HEIGHT / 2);
+          this.jumpsLeft = 2;
+          this.wasGrounded = false;
+        }
+
+        updateHud() {
+          this.hud.setText("점수: " + this.score + "  생명: " + this.lives);
+        }
+
+        finish(won) {
+          if (this.finished) return;
+          this.finished = true;
+          this.physics.pause();
+          this.renderCharacters();
+          this.add.text(WIDTH / 2, HEIGHT / 2, [
+            won ? "스테이지 클리어!" : "게임 오버",
+            "최종 점수 " + this.score + "점  |  R 다시 시작"
+          ], {
+            fontFamily: "Arial, sans-serif", fontSize: "38px", color: "#000000",
+            align: "center", backgroundColor: "#ffffff",
+            padding: { x: 30, y: 18 }
+          }).setOrigin(0.5).setDepth(4);
+        }
+
+        update() {
+          const justPressed = Phaser.Input.Keyboard.JustDown;
+          if (justPressed(this.restartKey)) {
+            this.scene.restart();
+            return;
+          }
+          if (this.finished) return;
+
+          const body = this.player.body;
+          const grounded = body.blocked.down || body.touching.down;
+          if (grounded && !this.wasGrounded) this.jumpsLeft = 2;
+          if (!grounded && this.wasGrounded && this.jumpsLeft === 2) this.jumpsLeft = 1;
+          this.wasGrounded = grounded;
+
+          const direction = Number(this.keys.right.isDown) - Number(this.keys.left.isDown);
+          body.setVelocityX(direction * MOVE_SPEED);
+          if (justPressed(this.keys.space) && this.jumpsLeft > 0) {
+            body.setVelocityY(this.jumpsLeft === 2 ? -JUMP_SPEED : -AIR_JUMP_SPEED);
+            this.jumpsLeft--;
+          }
+
+          for (const enemy of this.enemies.getChildren()) {
+            if (enemy.x >= enemy.getData("right")) enemy.body.setVelocityX(-105);
+            if (enemy.x <= enemy.getData("left")) enemy.body.setVelocityX(105);
+          }
+          this.renderCharacters();
+        }
+      }
+
+      new Phaser.Game({
+        type: Phaser.AUTO,
+        parent: "game",
+        width: WIDTH,
+        height: HEIGHT,
+        backgroundColor: "#8bcde6",
+        scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+        physics: { default: "arcade", arcade: { gravity: { y: GRAVITY } } },
+        scene: MiniMario
+      });
+    }
+
+    if (window.Phaser) {
+      startGame();
+    } else {
+      document.getElementById("game").textContent = "인터넷 연결을 확인한 뒤 새로고침하세요.";
+    }
+  </script>
+</body>
+</html>
